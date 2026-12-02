@@ -889,6 +889,10 @@ def _verify_other_clauses_columns(
         for k in ("where", "group", "having", "order", "qualify")
     ]
     clauses += [j.args.get("on") for j in query_statement.args.get("joins") or []]
+    # the arguments of an UNNEST in FROM / JOIN read columns of the sibling tables
+    for src in [get_from(query_statement), *(query_statement.args.get("joins") or [])]:
+        if src is not None:
+            clauses += list(find_direct(src, expr.Unnest))
     for join in query_statement.args.get("joins") or []:
         for ident in join.args.get("using") or []:
             _verify_using_column(ident, join, from_tables, context)
@@ -958,12 +962,19 @@ def _get_from_clause_tables(
             for sub in find_direct(clause, expr.Subquery):
                 _verify_query_statement(sub.this, context)
                 _add_table_alias(sub, context, sources)
+            # a VALUES table with a column list: `(VALUES ...) AS h(vals)`
+            for values in find_direct(clause, expr.Values):
+                alias = values.args.get("alias")
+                if alias is not None and alias.columns:
+                    context.dynamic_tables[alias.name] = {c.name for c in alias.columns}
+                    sources.add(alias.name)
+            # UNNEST as the FROM source or in a join
+            for unnest in find_direct(clause, expr.Unnest):
+                _add_table_alias(unnest, context, sources)
         for join_clause in join_clauses:
             for lateral in find_direct(join_clause, expr.Lateral):
                 _verify_query_statement(lateral.this.find(expr.Select), context)
                 _add_table_alias(lateral, context, sources)
-            for unnest in find_direct(join_clause, expr.Unnest):
-                _add_table_alias(unnest, context, sources)
     finally:
         context.pop_tables()
     return result

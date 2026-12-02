@@ -3,7 +3,11 @@
 ## Unreleased
 
 ### Fixed
+- `UNNEST` as the only FROM source (`FROM UNNEST(...) AS t(n)`) was rejected: its column alias was resolved against the policy's tables. UNNEST aliases now work in FROM as they did in a JOIN, and `(VALUES ...) AS h(c)` exposes its column list.
 - Struct field access (`l.dns.provider`, `dns.provider`) was read as column `provider` of table `l`/`dns` and dropped from SELECT (silently rewriting the query) or rejected elsewhere. The leading parts that do not name a visible table are now read as the column, and the rest as its fields, so the column allow-list and masks apply to the real column (`dns`).
+
+### Security
+- Columns inside the arguments of an `UNNEST` in FROM/JOIN (`CROSS JOIN UNNEST(ARRAY[c.secret])`) were never checked against the column allow-list.
 
 ## 0.2.4 - 2026-11-25
 
