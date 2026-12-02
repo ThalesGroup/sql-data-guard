@@ -24,6 +24,7 @@ from .verification_utils import (
     same_name,
     get_where,
     get_from,
+    normalize_struct_access,
 )
 
 _DEFAULT_MAX_LENGTH = 10_000
@@ -165,6 +166,7 @@ def _verify_sql(
                 f"{parsed.key.upper()} statement is not allowed", False, 0.9
             )
         elif isinstance(parsed, expr.Query):
+            normalize_struct_access(parsed)
             _verify_functions(parsed, result)
             _verify_query_statement(parsed, result)
         else:

@@ -1,4 +1,4 @@
-from typing import Generator, Type
+from typing import Generator, List, Optional, Type
 
 import sqlglot.expressions as expr
 
@@ -81,3 +81,63 @@ def get_where(query: expr.Expression):
 def get_from(query: expr.Expression):
     """The FROM clause of this query only. Newer sqlglot versions call the arg "from_"."""
     return query.args.get("from") or query.args.get("from_")
+
+
+def _scope_sources(col: expr.Column) -> tuple:
+    """Tables and dynamic names (aliases of subqueries, CTEs...) a column may refer to."""
+    tables: List[expr.Table] = []
+    names = set()
+    node: Optional[expr.Expression] = col
+    while node is not None:
+        if isinstance(node, expr.Select):
+            for src in [get_from(node), *(node.args.get("joins") or [])]:
+                if src is None:
+                    continue
+                for t in src.find_all(expr.Table, expr.Subquery, expr.Lateral, expr.Unnest):
+                    if isinstance(t, expr.Table):
+                        tables.append(t)
+                    elif t.alias:
+                        names.add(t.alias.lower())
+        if isinstance(node, expr.Query) and node.args.get("with"):
+            names.update(c.alias.lower() for c in node.args["with"].expressions)
+        node = node.parent
+    return tables, names
+
+
+def normalize_struct_access(parsed: expr.Expression) -> None:
+    """
+    sqlglot reads `l.dns.provider` as catalog/db/table/column parts. When the leading parts do
+    not name a visible table, the extra parts are struct fields of a column: rewrite them as
+    `Dot(Column(l.dns), provider)` so the column checks (allow-list, masks) see the real column.
+    """
+    for col in list(parsed.find_all(expr.Column)):
+        parts = [col.args.get(k) for k in ("catalog", "db", "table")]
+        parts = [p for p in parts if p] + [col.this]
+        if len(parts) < 2 or not isinstance(col.this, expr.Identifier):
+            continue
+        tables, names = _scope_sources(col)
+        qual_len = 0
+        for n in (3, 2, 1):
+            if n >= len(parts):
+                continue
+            qual = parts[:n]
+            if any(
+                same_name(t.alias_or_name if n == 1 else t.name, qual[-1].name)
+                and (n < 2 or same_name(t.db, qual[-2].name))
+                and (n < 3 or same_name(t.catalog, qual[-3].name))
+                for t in tables
+            ):
+                qual_len = n
+                break
+        else:
+            if parts[0].name.lower() in names:
+                qual_len = 1
+        if len(parts) - qual_len < 2:
+            continue
+        args = {"this": parts[qual_len].copy()}
+        for key, p in zip(("table", "db", "catalog"), reversed(parts[:qual_len])):
+            args[key] = p.copy()
+        node: expr.Expression = expr.Column(**args)
+        for field in parts[qual_len + 1 :]:
+            node = expr.Dot(this=node, expression=field.copy())
+        col.replace(node)

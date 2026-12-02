@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Struct field access (`l.dns.provider`, `dns.provider`) was read as column `provider` of table `l`/`dns` and dropped from SELECT (silently rewriting the query) or rejected elsewhere. The leading parts that do not name a visible table are now read as the column, and the rest as its fields, so the column allow-list and masks apply to the real column (`dns`).
+
 ## 0.2.4 - 2026-11-25
 
 ### Fixed
