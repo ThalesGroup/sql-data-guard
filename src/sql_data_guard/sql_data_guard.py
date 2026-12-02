@@ -28,6 +28,7 @@ from .verification_utils import (
 )
 
 _DEFAULT_MAX_LENGTH = 10_000
+_SHOW_TYPE = getattr(expr, "Show", None)
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +162,9 @@ def _verify_sql(
     if parsed:
         if isinstance(parsed, expr.Command):
             result.add_error(f"{parsed.name} statement is not allowed", False, 0.9)
+        elif _SHOW_TYPE is not None and isinstance(parsed, _SHOW_TYPE):
+            # newer sqlglot parses SHOW into a Show node for some dialects (trino, mysql...)
+            result.add_error("SHOW statement is not allowed", False, 0.9)
         elif isinstance(parsed, (expr.Delete, expr.Insert, expr.Update, expr.Create)):
             result.add_error(
                 f"{parsed.key.upper()} statement is not allowed", False, 0.9

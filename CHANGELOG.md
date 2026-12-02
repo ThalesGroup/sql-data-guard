@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- `SHOW ...` with `allow_metadata` off is again rejected with "SHOW statement is not allowed" on newer sqlglot (30.37), where trino/mysql parse it into a `Show` node and the error became "Could not find a query statement".
 - `UNNEST` as the only FROM source (`FROM UNNEST(...) AS t(n)`) was rejected: its column alias was resolved against the policy's tables. UNNEST aliases now work in FROM as they did in a JOIN, and `(VALUES ...) AS h(c)` exposes its column list.
 - Struct field access (`l.dns.provider`, `dns.provider`) was read as column `provider` of table `l`/`dns` and dropped from SELECT (silently rewriting the query) or rejected elsewhere. The leading parts that do not name a visible table are now read as the column, and the rest as its fields, so the column allow-list and masks apply to the real column (`dns`).
 
