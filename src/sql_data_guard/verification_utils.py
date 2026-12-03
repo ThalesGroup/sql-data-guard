@@ -141,3 +141,55 @@ def normalize_struct_access(parsed: expr.Expression) -> None:
         for field in parts[qual_len + 1 :]:
             node = expr.Dot(this=node, expression=field.copy())
         col.replace(node)
+
+
+def _identifier_chain(node: expr.Expression) -> Optional[List[expr.Identifier]]:
+    """`a`, `a.b`, `a.b.c`...: the identifiers of a Dot chain made only of identifiers, else None."""
+    parts: List[expr.Identifier] = []
+    while isinstance(node, expr.Dot) and isinstance(node.expression, expr.Identifier):
+        parts.insert(0, node.expression)
+        node = node.this
+    if not isinstance(node, expr.Identifier):
+        return None
+    parts.insert(0, node)
+    return parts
+
+
+def _chain_to_column(parts: List[expr.Identifier]) -> expr.Expression:
+    head, rest = parts[:4], parts[4:]
+    args = {"this": head[-1].copy()}
+    for key, ident in zip(("table", "db", "catalog"), reversed(head[:-1])):
+        args[key] = ident.copy()
+    node: expr.Expression = expr.Column(**args)
+    for field in rest:
+        node = expr.Dot(this=node, expression=field.copy())
+    return node
+
+
+def _columnize(node: expr.Expression) -> expr.Expression:
+    """Turns the bare identifiers of an expression into Columns (parentheses, operators, calls)."""
+    parts = _identifier_chain(node)
+    if parts is not None:
+        return _chain_to_column(parts)
+    if isinstance(node, (expr.Paren, expr.Binary, expr.Unary, expr.Func)) and not isinstance(
+        node, expr.Lambda
+    ):
+        for key, value in list(node.args.items()):
+            if isinstance(value, expr.Expression):
+                node.set(key, _columnize(value))
+            elif isinstance(value, list):
+                node.set(key, [_columnize(v) if isinstance(v, expr.Expression) else v for v in value])
+    return node
+
+
+def normalize_dot_calls(parsed: expr.Expression) -> None:
+    """
+    DuckDB's dot function chaining (`jersey_no.abs()`, `p.name.upper()`, `(a + b).abs()`) is
+    parsed as `Dot(<expression>, Anonymous)` with bare Identifiers instead of Columns, so no
+    column check saw them. They are rewritten to Columns (the SQL text does not change). A
+    schema-qualified function call (`main.fn(x)`) has the same shape and is treated the same way:
+    the qualifier is checked as a column and rejected, as it cannot be told apart.
+    """
+    for dot in list(parsed.find_all(expr.Dot)):
+        if isinstance(dot.expression, expr.Func) and dot.this is not None:
+            dot.set("this", _columnize(dot.this))

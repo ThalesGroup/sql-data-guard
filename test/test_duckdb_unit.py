@@ -234,3 +234,543 @@ class TestDuckdbDialect:
                 }
             ],
         )
+
+
+class TestDuckdbSyntax:
+    """DuckDB-only syntax: star modifiers, GROUP/ORDER BY ALL, FROM-first, join types..."""
+
+    @pytest.fixture(scope="class")
+    def cnn(self):
+        with duckdb.connect(":memory:") as conn:
+            conn.execute(
+                "CREATE TABLE players (name TEXT, jersey_no INT, position TEXT, age INT)"
+            )
+            conn.execute(
+                "INSERT INTO players VALUES ('Ronaldo', 7, 'CF', 40), "
+                "('Messi', 10, 'RWF', 38), ('Neymar', 11, 'LWF', 32), "
+                "('Mbappe', 12, 'LWF', 26)"
+            )
+            conn.execute("CREATE TABLE stats (player_name TEXT, goals INT, secret INT)")
+            conn.execute(
+                "INSERT INTO stats VALUES ('Ronaldo', 1030, 1), ('Messi', 991, 2), "
+                "('Neymar', 650, 3), ('Mbappe', 410, 4)"
+            )
+            yield conn
+
+    @pytest.fixture(scope="class")
+    def config(self) -> dict:
+        # jersey_no, stats.secret are hidden; only players older than 30 are visible
+        return {
+            "tables": [
+                {
+                    "table_name": "players",
+                    "columns": ["name", "position", "age"],
+                    "restrictions": [{"column": "age", "value": 30, "operation": ">"}],
+                },
+                {"table_name": "stats", "columns": ["player_name", "goals"]},
+            ]
+        }
+
+    # ---- star modifiers -------------------------------------------------
+
+    def test_star_exclude_expanded(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT * EXCLUDE (age) FROM players WHERE age > 30",
+            config,
+            errors={"SELECT * is not allowed"},
+            fix="SELECT name, position, age FROM players WHERE age > 30",
+            cnn=cnn,
+            data=[
+                {"name": "Ronaldo", "position": "CF", "age": 40},
+                {"name": "Messi", "position": "RWF", "age": 38},
+                {"name": "Neymar", "position": "LWF", "age": 32},
+            ],
+        )
+
+    def test_star_exclude_hidden_column(self, config, cnn):
+        # excluding a hidden column does not make a plain * acceptable
+        _verify_sql_test_duckdb(
+            "SELECT * EXCLUDE (jersey_no) FROM players WHERE age > 30",
+            config,
+            errors={"SELECT * is not allowed"},
+            fix="SELECT name, position, age FROM players WHERE age > 30",
+            cnn=cnn,
+            data=[
+                {"name": "Ronaldo", "position": "CF", "age": 40},
+                {"name": "Messi", "position": "RWF", "age": 38},
+                {"name": "Neymar", "position": "LWF", "age": 32},
+            ],
+        )
+
+    def test_star_replace_hidden_column(self, config, cnn):
+        # the REPLACE expression reads a hidden column; it must not be executed
+        _verify_sql_test_duckdb(
+            "SELECT * REPLACE (jersey_no AS name) FROM players WHERE age > 30",
+            config,
+            errors={"SELECT * is not allowed"},
+            fix="SELECT name, position, age FROM players WHERE age > 30",
+            cnn=cnn,
+            data=[
+                {"name": "Ronaldo", "position": "CF", "age": 40},
+                {"name": "Messi", "position": "RWF", "age": 38},
+                {"name": "Neymar", "position": "LWF", "age": 32},
+            ],
+        )
+
+    def test_star_exclude_missing_restriction(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT * EXCLUDE (position) FROM players",
+            config,
+            errors={
+                "Missing restriction for table: players column: age value: 30",
+                "SELECT * is not allowed",
+            },
+            fix="SELECT name, position, age FROM players WHERE age > 30",
+            cnn=cnn,
+            data=[
+                {"name": "Ronaldo", "position": "CF", "age": 40},
+                {"name": "Messi", "position": "RWF", "age": 38},
+                {"name": "Neymar", "position": "LWF", "age": 32},
+            ],
+        )
+
+    # ---- COLUMNS() expands to every column, hidden ones included -------------
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT COLUMNS(*) FROM players WHERE age > 30",
+            "SELECT COLUMNS('jersey.*') FROM players WHERE age > 30",
+            "SELECT COLUMNS(c -> c LIKE '%_no') FROM players WHERE age > 30",
+            "SELECT min(COLUMNS(*)) FROM players WHERE age > 30",
+        ],
+    )
+    def test_columns_expression_not_leaking(self, config, cnn, sql):
+        result = verify_sql(sql, config, "duckdb")
+        assert result["errors"] == ["COLUMNS() is not allowed"]
+        assert result["fixed"] is None
+
+    # ---- GROUP BY ALL / ORDER BY ALL --------------------------------------
+
+    def test_group_by_all(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT position, count(*) AS n FROM players WHERE age > 30 "
+            "GROUP BY ALL ORDER BY position",
+            config,
+            cnn=cnn,
+            data=[
+                {"position": "CF", "n": 1},
+                {"position": "LWF", "n": 1},
+                {"position": "RWF", "n": 1},
+            ],
+        )
+
+    def test_group_by_all_missing_restriction(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT position, count(*) AS n FROM players GROUP BY ALL ORDER BY position",
+            config,
+            errors={"Missing restriction for table: players column: age value: 30"},
+            fix="SELECT position, COUNT(*) AS n FROM players WHERE age > 30 "
+            "GROUP BY ALL ORDER BY position",
+            cnn=cnn,
+            data=[
+                {"position": "CF", "n": 1},
+                {"position": "LWF", "n": 1},
+                {"position": "RWF", "n": 1},
+            ],
+        )
+
+    def test_group_by_all_hidden_column(self, config):
+        # GROUP BY ALL groups by the hidden column, so it can not just be dropped
+        result = verify_sql(
+            "SELECT jersey_no, count(*) FROM players WHERE age > 30 GROUP BY ALL",
+            config,
+            "duckdb",
+        )
+        assert any("jersey_no" in e for e in result["errors"])
+        assert "jersey_no" not in (result["fixed"] or "")
+
+    def test_order_by_all(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT name FROM players WHERE age > 30 ORDER BY ALL DESC",
+            config,
+            cnn=cnn,
+            data=[{"name": "Ronaldo"}, {"name": "Neymar"}, {"name": "Messi"}],
+        )
+
+    def test_order_by_all_star_expanded(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT * FROM players WHERE age > 30 ORDER BY ALL",
+            config,
+            errors={"SELECT * is not allowed"},
+            fix="SELECT name, position, age FROM players WHERE age > 30 ORDER BY ALL",
+            cnn=cnn,
+            data=[
+                {"name": "Messi", "position": "RWF", "age": 38},
+                {"name": "Neymar", "position": "LWF", "age": 32},
+                {"name": "Ronaldo", "position": "CF", "age": 40},
+            ],
+        )
+
+    # ---- FROM-first, QUALIFY, SAMPLE, lambdas, structs -----------------------
+
+    def test_from_first(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "FROM players SELECT name WHERE age > 30 ORDER BY name",
+            config,
+            cnn=cnn,
+            data=[{"name": "Messi"}, {"name": "Neymar"}, {"name": "Ronaldo"}],
+        )
+
+    def test_from_only_expanded(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "FROM players",
+            config,
+            errors={
+                "Missing restriction for table: players column: age value: 30",
+                "SELECT * is not allowed",
+            },
+            fix="SELECT name, position, age FROM players WHERE age > 30",
+            cnn=cnn,
+            data=[
+                {"name": "Ronaldo", "position": "CF", "age": 40},
+                {"name": "Messi", "position": "RWF", "age": 38},
+                {"name": "Neymar", "position": "LWF", "age": 32},
+            ],
+        )
+
+    def test_qualify(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT name FROM players WHERE age > 30 "
+            "QUALIFY row_number() OVER (ORDER BY age DESC) = 1",
+            config,
+            cnn=cnn,
+            data=[{"name": "Ronaldo"}],
+        )
+
+    def test_qualify_hidden_column(self, config):
+        result = verify_sql(
+            "SELECT name FROM players WHERE age > 30 "
+            "QUALIFY row_number() OVER (ORDER BY jersey_no) = 1",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] == ["Column jersey_no is not allowed"]
+        assert result["fixed"] is None
+
+    def test_qualify_does_not_replace_restriction(self, config, cnn):
+        # QUALIFY filters after the window; the row restriction must still be in WHERE
+        _verify_sql_test_duckdb(
+            "SELECT name FROM players QUALIFY row_number() OVER (ORDER BY age) = 1",
+            config,
+            errors={"Missing restriction for table: players column: age value: 30"},
+            fix="SELECT name FROM players WHERE age > 30 "
+            "QUALIFY ROW_NUMBER() OVER (ORDER BY age) = 1",
+            cnn=cnn,
+            data=[{"name": "Neymar"}],
+        )
+
+    def test_using_sample_keeps_restriction(self, config, cnn):
+        # the restriction is a WHERE, applied before the sample is taken
+        _verify_sql_test_duckdb(
+            "SELECT name FROM players USING SAMPLE 100 ROWS",
+            config,
+            errors={"Missing restriction for table: players column: age value: 30"},
+            fix="SELECT name FROM players WHERE age > 30 USING SAMPLE RESERVOIR (100 ROWS)",
+            cnn=cnn,
+        )
+
+    def test_lambda_hidden_column(self, config):
+        result = verify_sql(
+            "SELECT list_transform([1, 2], x -> x + jersey_no) FROM players "
+            "WHERE age > 30",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] == [
+            "Column jersey_no is not allowed. Column removed from SELECT clause",
+            "No legal elements in SELECT clause",
+        ]
+        assert result["fixed"] is None
+
+    def test_lambda_allowed_column(self, config):
+        # not executed: DuckDB deprecates the -> lambda syntax in newer releases
+        result = verify_sql(
+            "SELECT list_transform([1, 2], x -> x + age) AS l FROM players "
+            "WHERE age > 30",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] == []
+
+    def test_struct_literal_field(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT {'a': age}.a AS a FROM players WHERE age > 30 AND name = 'Ronaldo'",
+            config,
+            cnn=cnn,
+            data=[{"a": 40}],
+        )
+
+    def test_struct_literal_hidden_column(self, config):
+        result = verify_sql(
+            "SELECT {'a': jersey_no}.a AS a FROM players WHERE age > 30",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] != []
+        assert "jersey_no" not in (result["fixed"] or "")
+
+    def test_duckdb_operators_and_casts(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT age::VARCHAR AS a, age // 7 AS d, power(age, 2) AS p, "
+            "TRY_CAST(name AS INT) AS t FROM players "
+            "WHERE age > 30 AND regexp_matches(name, 'Ron.*')",
+            config,
+            cnn=cnn,
+            data=[{"a": "40", "d": 5, "p": 1600.0, "t": None}],
+        )
+
+    def test_filter_clause_and_arg_max(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT arg_max(name, age) AS oldest, "
+            "count(*) FILTER (WHERE age > 35) AS n FROM players WHERE age > 30",
+            config,
+            cnn=cnn,
+            data=[{"oldest": "Ronaldo", "n": 2}],
+        )
+
+    def test_unnest_in_select(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT unnest([age, age + 1]) AS a FROM players "
+            "WHERE age > 30 AND name = 'Ronaldo'",
+            config,
+            cnn=cnn,
+            data=[{"a": 40}, {"a": 41}],
+        )
+
+    # ---- DuckDB join types --------------------------------------------------
+
+    def test_semi_join(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT name FROM players SEMI JOIN stats ON name = player_name "
+            "WHERE age > 30 ORDER BY name",
+            config,
+            cnn=cnn,
+            data=[{"name": "Messi"}, {"name": "Neymar"}, {"name": "Ronaldo"}],
+        )
+
+    def test_anti_join_hidden_column(self, config):
+        # inferring hidden data through the join condition is a leak
+        result = verify_sql(
+            "SELECT name FROM players ANTI JOIN stats ON name = player_name "
+            "AND secret > 2 WHERE age > 30",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] == ["Column secret is not allowed"]
+        assert result["fixed"] is None
+
+    def test_asof_join_hidden_column(self, config):
+        result = verify_sql(
+            "SELECT name FROM players ASOF JOIN stats ON jersey_no >= secret "
+            "WHERE age > 30",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] != []
+        assert result["fixed"] is None
+
+    def test_positional_join_second_table_restricted(self, config):
+        result = verify_sql(
+            "SELECT name, secret FROM players POSITIONAL JOIN stats WHERE age > 30",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] != []
+        assert "secret" not in (result["fixed"] or "")
+
+    def test_union_by_name(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT name FROM players WHERE age > 30 AND name = 'Ronaldo' "
+            "UNION ALL BY NAME SELECT player_name AS name FROM stats "
+            "WHERE goals > 1000",
+            config,
+            cnn=cnn,
+            data=[{"name": "Ronaldo"}, {"name": "Ronaldo"}],
+        )
+
+    def test_union_by_name_missing_restriction(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT name FROM players WHERE age > 30 AND name = 'Ronaldo' "
+            "UNION BY NAME SELECT name FROM players ORDER BY name",
+            config,
+            errors={"Missing restriction for table: players column: age value: 30"},
+            fix="SELECT name FROM players WHERE age > 30 AND name = 'Ronaldo' "
+            "UNION BY NAME SELECT name FROM players WHERE age > 30 ORDER BY name",
+            cnn=cnn,
+            data=[{"name": "Messi"}, {"name": "Neymar"}, {"name": "Ronaldo"}],
+        )
+
+    # ---- statements and table sources DuckDB adds ---------------------------------
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT * FROM read_csv('/etc/passwd')",
+            "SELECT * FROM read_text('/etc/passwd')",
+            "SELECT * FROM glob('*')",
+            "SELECT * FROM '/etc/passwd'",
+            "SELECT * FROM 'data.parquet'",
+            "SELECT * FROM duckdb_tables()",
+            "SELECT * FROM duckdb_settings()",
+            "SELECT * FROM range(10)",
+            "SELECT getenv('HOME')",
+            "SELECT current_setting('home_directory')",
+        ],
+    )
+    def test_table_functions_and_files_rejected(self, config, sql):
+        result = verify_sql(sql, config, "duckdb")
+        assert result["errors"] != []
+        assert result["fixed"] is None
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "COPY players TO '/tmp/x.csv'",
+            "PIVOT players ON position USING count(*)",
+            "UNPIVOT players ON name, position",
+            "ATTACH '/tmp/other.db' AS other",
+            "INSTALL httpfs",
+            "LOAD httpfs",
+            "SET enable_external_access = true",
+            "PRAGMA database_list",
+            "EXPORT DATABASE '/tmp/export'",
+            "CALL pragma_version()",
+            "CREATE TABLE t AS SELECT * FROM players",
+            "SUMMARIZE players",
+        ],
+    )
+    def test_duckdb_statements_rejected(self, config, sql):
+        result = verify_sql(sql, config, "duckdb")
+        assert result["errors"] != []
+        assert result["fixed"] is None
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT * FROM players PIVOT (count(*) FOR position IN ('CF', 'RWF'))",
+            "SELECT name FROM players PIVOT (sum(jersey_no) FOR position IN ('CF')) "
+            "WHERE age > 30",
+            "SELECT * FROM players UNPIVOT (v FOR k IN (jersey_no, age))",
+        ],
+    )
+    def test_pivot_in_from_rejected(self, config, sql):
+        # columns inside PIVOT/UNPIVOT are not checked and the restriction can not
+        # be applied before the pivot
+        result = verify_sql(sql, config, "duckdb")
+        assert "PIVOT/UNPIVOT on table players is not allowed" in result["errors"]
+        assert result["fixed"] is None
+
+    def test_hidden_column_in_where_via_replacement(self, config):
+        result = verify_sql(
+            "SELECT name FROM players WHERE age > 30 AND jersey_no = 10",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] == ["Column jersey_no is not allowed"]
+        assert result["fixed"] is None
+
+    # ---- star with a name filter, dot function chaining, WINDOW, NATURAL JOIN ----
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT * LIKE 'jersey%' FROM players WHERE age > 30",
+            "SELECT * GLOB 'jersey*' FROM players WHERE age > 30",
+            "SELECT * SIMILAR TO 'jersey.*' FROM players WHERE age > 30",
+            "SELECT * NOT SIMILAR TO 'name' FROM players WHERE age > 30",
+        ],
+    )
+    def test_star_with_name_filter_is_expanded(self, config, cnn, sql):
+        # `* LIKE 'x%'` picks columns by name: it must never reach a hidden column
+        _verify_sql_test_duckdb(
+            sql,
+            config,
+            errors={"SELECT * is not allowed"},
+            fix="SELECT name, position, age FROM players WHERE age > 30",
+            cnn=cnn,
+            data=[
+                {"name": "Ronaldo", "position": "CF", "age": 40},
+                {"name": "Messi", "position": "RWF", "age": 38},
+                {"name": "Neymar", "position": "LWF", "age": 32},
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT jersey_no.abs() FROM players WHERE age > 30",
+            "SELECT players.jersey_no.abs() FROM players WHERE age > 30",
+            "SELECT p.jersey_no.abs() FROM players p WHERE age > 30",
+            "SELECT (jersey_no).abs() FROM players WHERE age > 30",
+            "SELECT (jersey_no + 1).abs() FROM players WHERE age > 30",
+            "SELECT name.upper(), jersey_no.abs() FROM players WHERE age > 30",
+            "SELECT name FROM players WHERE age > 30 AND jersey_no.abs() = 10",
+            "SELECT name FROM players WHERE age > 30 ORDER BY jersey_no.abs()",
+            "SELECT name FROM players WHERE age > 30 AND (jersey_no).abs() = 10",
+        ],
+    )
+    def test_dot_function_call_on_hidden_column(self, config, sql):
+        # `col.fn()` is parsed without a Column node: it used to skip every column check
+        result = verify_sql(sql, config, "duckdb")
+        assert result["errors"] != []
+        assert any("jersey_no" in e for e in result["errors"])
+        assert "jersey_no" not in (result["fixed"] or "")
+
+    def test_dot_function_call_on_allowed_column(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT name.upper() AS n, (age + 1).abs() AS a FROM players "
+            "WHERE age > 30 AND name = 'Ronaldo'",
+            config,
+            cnn=cnn,
+            data=[{"n": "RONALDO", "a": 41}],
+        )
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT name, row_number() OVER w AS r FROM players WHERE age > 30 "
+            "WINDOW w AS (ORDER BY jersey_no)",
+            "SELECT name, sum(age) OVER w AS s FROM players WHERE age > 30 "
+            "WINDOW w AS (PARTITION BY jersey_no)",
+        ],
+    )
+    def test_named_window_on_hidden_column(self, config, sql):
+        # the order / partition of a named window leaks the hidden column's ordering
+        result = verify_sql(sql, config, "duckdb")
+        assert result["errors"] == ["Column jersey_no is not allowed"]
+        assert result["fixed"] is None
+
+    def test_named_window_on_allowed_column(self, config, cnn):
+        _verify_sql_test_duckdb(
+            "SELECT name, row_number() OVER w AS r FROM players WHERE age > 30 "
+            "WINDOW w AS (ORDER BY age) ORDER BY r",
+            config,
+            cnn=cnn,
+            data=[
+                {"name": "Neymar", "r": 1},
+                {"name": "Messi", "r": 2},
+                {"name": "Ronaldo", "r": 3},
+            ],
+        )
+
+    @pytest.mark.parametrize("kind", ["NATURAL JOIN", "NATURAL LEFT JOIN"])
+    def test_natural_join_rejected(self, config, kind):
+        # it joins on every shared column name, hidden ones included (an inference oracle)
+        result = verify_sql(
+            f"SELECT players.name FROM players {kind} stats WHERE age > 30",
+            config,
+            "duckdb",
+        )
+        assert result["errors"] == ["NATURAL JOIN is not allowed"]
+        assert result["fixed"] is None

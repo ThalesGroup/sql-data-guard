@@ -8,6 +8,12 @@
 - Struct field access (`l.dns.provider`, `dns.provider`) was read as column `provider` of table `l`/`dns` and dropped from SELECT (silently rewriting the query) or rejected elsewhere. The leading parts that do not name a visible table are now read as the column, and the rest as its fields, so the column allow-list and masks apply to the real column (`dns`).
 
 ### Security
+- DuckDB `COLUMNS(...)` (`COLUMNS(*)`, `COLUMNS('regex')`, `min(COLUMNS(*))`) expands to every column of the table, hidden ones included, and was accepted. It is now rejected.
+- DuckDB `* LIKE 'x%'` / `* GLOB` / `* SIMILAR TO` (a star limited by column name) was not recognised as a star and returned hidden columns. It is expanded to the allowed columns, like `*`.
+- DuckDB dot function chaining (`jersey_no.abs()`, `(a + b).abs()`) is parsed without a column node, so the column allow-list, masks and restrictions never saw the column (also in WHERE / ORDER BY, where the "fixed" query kept the condition). The identifiers are now checked as columns (DuckDB or unspecified dialect).
+- A named window (`WINDOW w AS (ORDER BY hidden)`) was not checked against the column allow-list; it exposed the ordering or grouping of a hidden column.
+- `NATURAL JOIN` is rejected: it joins on every column name the tables share, hidden ones included.
+- `PIVOT`/`UNPIVOT` attached to a table in FROM (DuckDB) is rejected: the columns inside it were not checked against the allow-list and the row restriction cannot be applied before the pivot (the rewrite did not run).
 - Columns inside the arguments of an `UNNEST` in FROM/JOIN (`CROSS JOIN UNNEST(ARRAY[c.secret])`) were never checked against the column allow-list.
 
 ## 0.2.4 - 2026-11-25

@@ -24,6 +24,7 @@ from .verification_utils import (
     same_name,
     get_where,
     get_from,
+    normalize_dot_calls,
     normalize_struct_access,
 )
 
@@ -170,6 +171,8 @@ def _verify_sql(
                 f"{parsed.key.upper()} statement is not allowed", False, 0.9
             )
         elif isinstance(parsed, expr.Query):
+            if str(dialect or "").lower() in ("", "duckdb"):
+                normalize_dot_calls(parsed)  # `x.abs()` method calls: DuckDB (or unspecified) only
             normalize_struct_access(parsed)
             _verify_functions(parsed, result)
             _verify_query_statement(parsed, result)
@@ -328,6 +331,14 @@ def _function_names(func: expr.Func):
     return primary, names
 
 
+def _is_columns_expansion(func: expr.Expression) -> bool:
+    """DuckDB's COLUMNS(...) expands to every column matching a pattern, hidden ones included."""
+    columns_cls = getattr(expr, "Columns", None)  # sqlglot parses it as Anonymous in older releases
+    if columns_cls is not None and isinstance(func, columns_cls):
+        return True
+    return isinstance(func, expr.Anonymous) and str(func.name).lower() == "columns"
+
+
 def _verify_functions(query: expr.Expression, context: VerificationContext):
     """
     Rejects calls to blocked functions (built-in list plus config["blocked_functions"]) and, when
@@ -339,6 +350,9 @@ def _verify_functions(query: expr.Expression, context: VerificationContext):
     allowed_config = context.config.get("allowed_functions")
     allowed = {f.lower() for f in allowed_config} if allowed_config is not None else None
     for func in query.find_all(expr.Func):
+        if _is_columns_expansion(func):
+            context.add_error("COLUMNS() is not allowed", False, 0.9)
+            continue
         if _is_syntax(func):
             continue
         display, names = _function_names(func)
@@ -525,6 +539,11 @@ def _verify_from_tables(context, query_statement):
                 sources.add(t.alias)
     context.push_sources(sources)  # popped by _verify_query_statement
     for t in from_tables:
+        if t.args.get("pivots"):
+            # the columns inside PIVOT/UNPIVOT are not checked and the restriction cannot be
+            # applied before the pivot, so it is rejected, like a top-level PIVOT statement
+            context.add_error(f"PIVOT/UNPIVOT on table {t.name} is not allowed", False, 0.9)
+            continue
         is_cte = not t.db and t.name in context.cte_names
         if not is_cte:
             _verify_table_reference(t, context)
@@ -658,6 +677,20 @@ def _is_values_only_select(select_clause: expr.Query) -> bool:
     )
 
 
+_STAR_FILTERS = tuple(
+    getattr(expr, n)
+    for n in ("Like", "ILike", "Glob", "SimilarTo", "RegexpLike", "RegexpILike")
+    if hasattr(expr, n)
+)
+
+
+def _is_filtered_star(e: expr.Expression) -> bool:
+    """DuckDB `* LIKE 'a%'`, `* GLOB`, `* SIMILAR TO`, `* NOT SIMILAR TO`: a star limited by column name."""
+    while isinstance(e, (expr.Not, expr.Escape)):
+        e = e.this
+    return isinstance(e, _STAR_FILTERS) and isinstance(e.this, expr.Star)
+
+
 def _verify_select_clause_element(
     from_tables: List[expr.Table], context: VerificationContext, e: expr.Expression
 ):
@@ -665,7 +698,7 @@ def _verify_select_clause_element(
         if not _verify_col(e, from_tables, context):
             return False
         _apply_mask(e, from_tables, context)
-    elif isinstance(e, expr.Star):
+    elif isinstance(e, expr.Star) or _is_filtered_star(e):
         if _star_allowed(from_tables, context):
             return True  # table_level_access: every source is approved as a whole
         context.add_error("SELECT * is not allowed", True, 0.1)
@@ -892,6 +925,12 @@ def _verify_other_clauses_columns(
         query_statement.args.get(k)
         for k in ("where", "group", "having", "order", "qualify")
     ]
+    # WINDOW w AS (PARTITION BY ... ORDER BY ...): the columns it orders / partitions by
+    clauses += list(query_statement.args.get("windows") or [])
+    for join in query_statement.args.get("joins") or []:
+        if str(join.args.get("method") or "").upper() == "NATURAL":
+            # joins on every column name the tables share, hidden columns included
+            context.add_error("NATURAL JOIN is not allowed", False, 0.9)
     clauses += [j.args.get("on") for j in query_statement.args.get("joins") or []]
     # the arguments of an UNNEST in FROM / JOIN read columns of the sibling tables
     for src in [get_from(query_statement), *(query_statement.args.get("joins") or [])]:
