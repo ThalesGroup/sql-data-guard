@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.5 - 2026-12-03
+
 ### Fixed
 - `SHOW ...` with `allow_metadata` off is again rejected with "SHOW statement is not allowed" on newer sqlglot (30.37), where trino/mysql parse it into a `Show` node and the error became "Could not find a query statement".
 - `UNNEST` as the only FROM source (`FROM UNNEST(...) AS t(n)`) was rejected: its column alias was resolved against the policy's tables. UNNEST aliases now work in FROM as they did in a JOIN, and `(VALUES ...) AS h(c)` exposes its column list.
