@@ -677,18 +677,15 @@ def _is_values_only_select(select_clause: expr.Query) -> bool:
     )
 
 
-_STAR_FILTERS = tuple(
-    getattr(expr, n)
-    for n in ("Like", "ILike", "Glob", "SimilarTo", "RegexpLike", "RegexpILike")
-    if hasattr(expr, n)
-)
-
-
 def _is_filtered_star(e: expr.Expression) -> bool:
-    """DuckDB `* LIKE 'a%'`, `* GLOB`, `* SIMILAR TO`, `* NOT SIMILAR TO`: a star limited by column name."""
-    while isinstance(e, (expr.Not, expr.Escape)):
+    """
+    DuckDB `* LIKE 'a%'`, `* GLOB`, `* SIMILAR TO`, `* NOT SIMILAR TO`: a star limited by column
+    name. Any binary operator on a star counts, as sqlglot's node for it differs between releases
+    (Like, Glob, SimilarTo, RegexpFullMatch...).
+    """
+    while isinstance(e, expr.Not):
         e = e.this
-    return isinstance(e, _STAR_FILTERS) and isinstance(e.this, expr.Star)
+    return isinstance(e, expr.Binary) and isinstance(e.this, expr.Star)
 
 
 def _verify_select_clause_element(
