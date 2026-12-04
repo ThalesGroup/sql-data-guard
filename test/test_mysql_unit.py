@@ -177,6 +177,22 @@ def test_syntax_old_sqlglot_cannot_parse(sql):
             "SELECT id FROM orders WHERE account_id = 0x7B",
             "SELECT id FROM orders WHERE (account_id = x'7B') AND account_id = 123",
         ),
+        (  # MySQL coerces these to 123, the guard must not take them as the restriction
+            "SELECT id FROM orders WHERE account_id = '123abc'",
+            "SELECT id FROM orders WHERE (account_id = '123abc') AND account_id = 123",
+        ),
+        (
+            "SELECT id FROM orders WHERE account_id = ' 123'",
+            "SELECT id FROM orders WHERE (account_id = ' 123') AND account_id = 123",
+        ),
+        (
+            "SELECT id FROM orders WHERE account_id = 1.23e2",
+            "SELECT id FROM orders WHERE (account_id = 1.23e2) AND account_id = 123",
+        ),
+        (  # AND binds tighter than OR: the OR branch must stay inside the parentheses
+            "SELECT id FROM orders WHERE account_id = 123 AND id = 1 OR id = 2",
+            "SELECT id FROM orders WHERE (account_id = 123 AND id = 1 OR id = 2) AND account_id = 123",
+        ),
     ],
 )
 def test_mysql_fixes(sql, fixed):
@@ -254,6 +270,11 @@ def _run_guarded(cursor, sql: str):
         "SELECT id FROM orders WHERE account_id = 123.5 OR account_id = 124",
         "SELECT id FROM orders WHERE account_id = 0x7C",
         "SELECT id FROM orders WHERE account_id = b'1111100'",
+        "SELECT id FROM orders WHERE account_id = '123abc'",
+        "SELECT id FROM orders WHERE account_id = ' 123'",
+        "SELECT id FROM orders WHERE account_id = 123.0",
+        "SELECT id FROM orders WHERE account_id = 1.23e2",
+        "SELECT id FROM orders WHERE account_id = 123 AND id = 1 OR id = 2",
         "SELECT id FROM orders WHERE id IN (SELECT id FROM orders)",
         "SELECT id FROM orders o JOIN orders p USING (id) WHERE o.account_id = 123",
     ],

@@ -11,3 +11,4 @@ plugins/dify/*.difypkg
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+.mcp.json
