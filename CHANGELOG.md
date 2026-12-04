@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-04
+
 ### Security
 - DuckDB `POSITIONAL JOIN` and `ASOF JOIN` are rejected when a table with restrictions is joined: they pair rows by position / with the nearest row before the restriction's `WHERE` runs, so the result depended on the rows the restriction hides (for example `orders POSITIONAL JOIN (SELECT ... ) v`, which the guard rewrote and ran).
 - An unqualified column in a query with a source whose columns are not checked (a CTE / derived table that kept a `*` with `table_level_access`, or a location) and a column-level table was accepted, although the database resolves it to the table, hidden columns included, when the other source lacks it. It is now rejected unless the table allows the column.
