@@ -354,6 +354,31 @@ def test_restriction_operations(dbs, engine, sql):
     check(dbs, engine, sql)
 
 
+# DuckDB joins that pair rows before WHERE runs: by position (POSITIONAL), or with the nearest
+# row of the other side (ASOF). The restriction filters after the pairing, so which rows pair
+# up depends on the rows it hides. Rejected on a restricted table.
+ORDER_DEPENDENT_JOINS = [
+    "SELECT e.id, v.n FROM employees e POSITIONAL JOIN (SELECT * FROM range(10) t(n)) v",
+    "SELECT e.id, v.n FROM employees e POSITIONAL JOIN (SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3) v",
+    "SELECT v.n, e.id FROM (SELECT 5 AS n) v POSITIONAL JOIN employees e",
+    "SELECT v.n, i.id FROM (SELECT 11 AS n UNION ALL SELECT 13) v ASOF JOIN invoices i ON v.n >= i.id",
+    "SELECT v.n, i.year FROM (SELECT 2026 AS n) v ASOF LEFT JOIN invoices i ON v.n >= i.year",
+    "SELECT count(*) FROM (SELECT 13 AS n) v ASOF JOIN invoices i ON v.n >= i.id",
+]
+
+
+@pytest.mark.parametrize("sql", ORDER_DEPENDENT_JOINS)
+def test_order_dependent_joins(dbs, sql):
+    result = check(dbs, "duckdb", sql)
+    assert result["fixed"] is None and not result["allowed"], result
+
+
+def test_order_dependent_join_without_restriction_is_allowed():
+    config = {"tables": [{"table_name": "audit_log", "columns": ["id"]}]}
+    sql = "SELECT a.id, v.n FROM audit_log a POSITIONAL JOIN (SELECT 1 AS n) v"
+    assert verify_sql(sql, config, "duckdb")["allowed"]
+
+
 # --------------------------------------------------------------------------- 2
 E_WHERE = " FROM employees WHERE region IN ('eu', 'us') AND level >= 2"
 MASKING = [

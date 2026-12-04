@@ -4,6 +4,7 @@ import sqlglot
 import sqlglot.expressions as expr
 
 from .column_masking import validate_column_masks
+from .resource_locations import validate_resources
 
 
 class UnsupportedRestrictionError(Exception):
@@ -179,6 +180,7 @@ def validate_restrictions(config: dict):
     _validate_force_limit(config)
     _validate_function_list(config, "blocked_functions")
     _validate_function_list(config, "allowed_functions")
+    validate_resources(config)
     # Ensure 'tables' exists in config and is not empty
     tables = config.get("tables", [])
     # Check if tables are empty

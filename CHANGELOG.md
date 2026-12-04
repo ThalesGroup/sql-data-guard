@@ -3,10 +3,14 @@
 ## Unreleased
 
 ### Security
+- DuckDB `POSITIONAL JOIN` and `ASOF JOIN` are rejected when a table with restrictions is joined: they pair rows by position / with the nearest row before the restriction's `WHERE` runs, so the result depended on the rows the restriction hides (for example `orders POSITIONAL JOIN (SELECT ... ) v`, which the guard rewrote and ran).
+- An unqualified column in a query with a source whose columns are not checked (a CTE / derived table that kept a `*` with `table_level_access`, or a location) and a column-level table was accepted, although the database resolves it to the table, hidden columns included, when the other source lacks it. It is now rejected unless the table allows the column.
+- A FROM name that DuckDB reads as a file (`FROM 'x.csv'`, `FROM 'dir/x.csv'`, `FROM "@stage/x"`) was handled as a table name, and `suggest_config` suggested approving it as a table. Unless a configured table has that name, it is now a location: rejected, and only approvable as a resource.
 - MySQL version-specific comments (`/*! ... */`, and MariaDB `/*M! ... */`) are rejected for the MySQL family of dialects (mysql, doris, starrocks). The server executes their content but sqlglot reads them as plain comments, so `WHERE account_id = 123 /*!50000 OR 1=1 */` or `SELECT /*! secret, */ id ...` passed verification and returned rows and columns the policy hides (confirmed on MySQL 8.4). Plain `/* */`, `/*+ hint */`, `#` and `-- ` comments, and `/*!` inside a string literal, are still accepted.
 - MySQL `@var := value` (writes session state) is rejected, and `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `IS_FREE_LOCK`, `IS_USED_LOCK`, `MASTER_POS_WAIT`, `SOURCE_POS_WAIT` and the GTID wait functions join the default blocked functions (they block or lock the connection).
 
 ### Added
+- Locations as approvable resources: `allowed_schemes` and `resources` (`[{"uri": "s3://bucket/sales/"}]`) let a query read files/objects directly, for now DuckDB's `FROM 's3://...'` / `FROM '/abs/path'` and its readers (`read_parquet`, `read_csv`, `read_json`... as FROM sources). A URI ending with `/` covers the directory on segment boundaries, any other URI one object; a `*` needs an approved directory containing the path before it. `suggest_config` suggests the exact location (or a glob's directory, never a whole bucket/host) when its scheme is allowed, and `merge_config` accepts `resources`. Without `allowed_schemes`, every location is rejected as before. See "Locations" in `docs/manual.md`.
 - `test/test_mysql_unit.py`: MySQL syntax, rejection and fix cases, plus differential tests that run the guarded query on a real MySQL when `SDG_MYSQL_PORT` is set (skipped otherwise).
 
 ## 0.2.5 - 2026-12-03

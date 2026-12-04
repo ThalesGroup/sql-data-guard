@@ -64,6 +64,8 @@ A repaired query has been verified to comply with the policy: for example a disa
 | `table_level_access` | no | `true` to let a table without `columns` be approved as a whole, so `SELECT *` is allowed on it. See [Table-level access](#table-level-access). |
 | `allow_metadata` | no | `true` to allow `SHOW` / `DESCRIBE` statements about the configured tables and databases. See [Metadata statements](#metadata-statements). |
 | `catalog_name` | no | Catalog/project of the tables (`catalog.schema.table`, `project.dataset.table`). See [Database names](#database-names). |
+| `allowed_schemes` | no | URI schemes (`s3`, `gs`, `file`...) a query may read locations from. Absent or empty: no location can be read. See [Locations](#locations). |
+| `resources` | no | Approved locations, `[{"uri": "s3://bucket/path/"}]`. See [Locations](#locations). |
 
 ### Table-level access
 
@@ -211,6 +213,26 @@ SELECT id FROM orders WHERE account_id = 123 LIMIT 100000   ->  ... LIMIT 100
 
 Anything that is not a plain positive integer is replaced too, because several databases treat it as "no limit": `LIMIT ALL`, `LIMIT NULL`, `LIMIT -1`, `LIMIT 5 + 1000000`, a sub-query as the limit, `FETCH FIRST n ROWS`. `UNION` queries are limited as a whole; sub-queries and CTEs are not changed (the cap is on the result returned to the caller). The change is reported as a fixable error, so the result has `allowed: false` and the capped query in `fixed`. `force_limit` must be a positive integer.
 
+## Locations
+
+Some databases read files and objects directly: in DuckDB `FROM 's3://bucket/sales/x.parquet'` or `FROM read_parquet('s3://...')`. Such a location is not a table, so it is rejected unless it is covered by an approved resource whose scheme is in `allowed_schemes`:
+
+```json
+{
+  "tables": [...],
+  "allowed_schemes": ["s3"],
+  "resources": [{"uri": "s3://bucket/sales/"}, {"uri": "s3://bucket/ref/fx.parquet"}]
+}
+```
+
+- A URI ending with `/` is a directory: it covers every location below it, on path segment boundaries (`s3://bucket/sales/` does not cover `s3://bucket/sales-2024/x`). Any other URI is one object, matched exactly. The scheme and bucket/host are compared case-insensitively, the path exactly. A whole bucket/host (`s3://bucket/`) and wildcards cannot be approved.
+- A `*` in a query (`read_parquet('s3://bucket/sales/2024/*.parquet')`) is allowed only if an approved directory contains the path before the first `*`, cut back to its last `/` (`s3://bucket/sales*/x` needs `s3://bucket/`, which cannot be approved).
+- The syntax accepted is narrow, as the database (not the guard) interprets the location: `scheme://authority/path` or an absolute local path (read as `file:///path`). Query strings, fragments, user info, ports, `%` escapes, `.`/`..` and empty segments, and the glob characters `?`, `[...]`, `{...}` are rejected. A local location (`file`) needs `file` in `allowed_schemes`; relative paths and `~` are always rejected. A directory you approve is trusted as a whole: symbolic links inside it, and files added later, are readable.
+- The location must be a string literal (or, for a reader, an array of string literals). Expressions, parameters and sub-queries are rejected.
+- Readers (DuckDB only): `read_parquet`, `parquet_scan`, `read_csv`, `read_csv_auto`, `read_json`, `read_json_auto`, `read_ndjson`, `read_ndjson_auto`, `read_json_objects`, `read_json_objects_auto`, `read_ndjson_objects` and `read_avro`, as a `FROM`/`JOIN` source. Their other arguments must be `name = <constant>` / `name := <constant>` options; `store_rejects` and the other rejects options are not allowed. They remain blocked anywhere else, and are blocked everywhere if they are in `blocked_functions`. Any other table function is rejected, including those an engine or extension adds: in particular readers whose input names other locations (`iceberg_scan` follows the data file paths in the table metadata; a scanner taking a location per partition), raw content and file metadata (`read_text`, `read_blob`, `parquet_metadata` and the other `parquet_*` functions, `avro_metadata`, `sniff_csv`), file listing (`glob`), catalog functions and `LATERAL` readers. The rules are per sqlglot dialect (`location_sources.py`), not per engine deployment; with no dialect, a name a dialect reads as a file is still not accepted as a table, but no reader is recognised. Other dialects' location forms (Spark ``parquet.`s3://...` ``, Snowflake stages, ClickHouse `s3()`) are rejected and cannot be approved yet.
+- A read by location usually bypasses the permissions of the database's catalog (table grants, row and column policies of a data catalog): the engine reads the object with the storage credentials of the connection. Only those credentials and these resources limit what can be read.
+- A resource is approved as a whole: any of its columns may be used, `*` over it is kept, and restrictions and masks do not apply to it (`force_limit` does). As its columns are not known, an **unqualified** column in a query where a column-level table is also visible (in the same query or an enclosing one) is rejected unless that table allows the column: if the file has no such column, the database would read the table's column instead. Qualify columns (`r.amount`) in such queries.
+
 ## Suggesting configuration changes
 
 When a query is rejected because it uses a table or column the configuration does not allow, `suggest_config` tells you what would have to be added, and `merge_config` applies it. This lets a person review and approve exactly what a query needs, instead of editing the configuration by hand.
@@ -229,13 +251,13 @@ verify_sql(sql, new_config, "postgres")       # allowed
 ```
 
 `suggest_config(sql, config, dialect=None)` returns:
-- `{"tables": [...]}` with only what is missing: new tables with the columns the query uses (in any clause, in sub-queries, CTEs and joins), and new columns for tables already configured. A table in a database/schema keeps its `database_name`. When the configuration has a `databases` list that lacks a database the query uses, the delta also has `"databases": [...]`.
+- `{"tables": [...]}` with only what is missing: new tables with the columns the query uses (in any clause, in sub-queries, CTEs and joins), and new columns for tables already configured. A table in a database/schema keeps its `database_name`. When the configuration has a `databases` list that lacks a database the query uses, the delta also has `"databases": [...]`. A [location](#locations) that no resource covers, with its scheme in `allowed_schemes`, gives `"resources": [{"uri": ...}]`: the exact location, or for a `*` its directory (never a whole bucket/host).
 - `{"tables": []}` if the query needs nothing added.
-- `None` when adding to the allow-list cannot make the query acceptable. This is the case for anything that is not a plain read-only query (several statements, `INSERT`/`DROP`/..., `SELECT INTO`), a blocked function, a column that cannot be attributed to one table (an unqualified column over several tables), a table the query uses without naming any of its columns (`SELECT *`, `COUNT(*)`), because a configured table must list its columns (with `table_level_access` the table is suggested without `columns` instead), a table of another catalog than `catalog_name`, and an unqualified table in strict mode.
+- `None` when adding to the allow-list cannot make the query acceptable. This is the case for anything that is not a plain read-only query (several statements, `INSERT`/`DROP`/..., `SELECT INTO`), a blocked function, a column that cannot be attributed to one table (an unqualified column over several tables), a table the query uses without naming any of its columns (`SELECT *`, `COUNT(*)`), because a configured table must list its columns (with `table_level_access` the table is suggested without `columns` instead), a table of another catalog than `catalog_name`, an unqualified table in strict mode, and a location that cannot be approved (scheme not in `allowed_schemes`, invalid or non-literal location, unsupported reader).
 
-The suggestion is checked before it is returned: `verify_sql` accepts the query with `merge_config(config, delta)`, and no table or column of the query is left outside the allow-list. Only `tables`, their `columns` and `databases` are ever suggested; restrictions, masks, function lists, `force_limit`, catalogs and the database flags are never changed, and a rejection for one of those reasons gives `None`. `suggest_config` never raises.
+The suggestion is checked before it is returned: `verify_sql` accepts the query with `merge_config(config, delta)`, and no table or column of the query is left outside the allow-list. Only `tables`, their `columns`, `databases` and `resources` are ever suggested; restrictions, masks, function lists, `force_limit`, catalogs, `allowed_schemes` and the database flags are never changed, and a rejection for one of those reasons gives `None`. `suggest_config` never raises.
 
-`merge_config(config, delta)` returns a copy of `config` with the delta added: columns are added to the table of the same name (and `database_name`), other tables are appended, delta `databases` are appended to `databases` (created if missing), and duplicates (compared case-insensitively) are skipped. A malformed delta, or one with keys other than `tables`/`databases` and, per table, `table_name`, `database_name` and `columns`, raises `ValueError`, so a delta that was edited by hand cannot add restrictions or other settings.
+`merge_config(config, delta)` returns a copy of `config` with the delta added: columns are added to the table of the same name (and `database_name`), other tables are appended, delta `databases` are appended to `databases` (created if missing), delta `resources` are added to `resources` (an entry covered by a broader one is dropped), and duplicates (compared case-insensitively) are skipped. A malformed delta, or one with keys other than `tables`/`databases`/`resources` and, per table, `table_name`, `database_name` and `columns`, raises `ValueError`, so a delta that was edited by hand cannot add restrictions or other settings.
 
 Whether to apply a suggestion is a decision for a person: it widens what queries can read.
 
@@ -246,6 +268,7 @@ Whether to apply a suggestion is a decision for a person: it widens what queries
 - **Tables.** Every table in `FROM`/`JOIN`, in every nested query, must be in `tables`. A CTE name can be used as a table only inside the query that defines it; it never makes a real table of the same name usable.
 - **Columns, in every clause.** Columns in `SELECT`, `WHERE`, `JOIN ... ON`/`USING`, `GROUP BY`, `HAVING`, `ORDER BY` and window clauses must be allowed for their table. A disallowed column in `SELECT` is removed (a fixable error); anywhere else the query is rejected, because removing it would change the meaning of the query. Columns of derived tables and CTEs are checked where they come from.
 - **Row restrictions** for each table, in each query that reads it (see above).
+  `POSITIONAL JOIN` and `ASOF JOIN` (DuckDB) are rejected on a restricted table, as they pair rows before the restriction filters them.
 - **Always-true conditions** (`OR 1 = 1`, `OR 'a' = 'a'`) are removed.
 - **Functions** (see [Function policy](#function-policy)). Calls to functions that read files, run commands, sleep, reach other servers, exhaust memory, or expose server details are rejected. The built-in list covers common cases (for example `pg_read_file`, `load_extension`, `pg_sleep`, `sleep`, `lo_import`, `dblink`, `set_config`, `getenv`, `read_csv`, `version`, `randomblob`, `UTL_*`/`DBMS_*` packages, `@@` system variables); add more with `blocked_functions`. This is a deny-list: for a database you do not fully trust the callers of, also use database permissions.
 - **Limits.** `max_length` characters; any other unexpected problem is reported as `allowed: false`.

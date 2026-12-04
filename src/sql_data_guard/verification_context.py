@@ -27,6 +27,8 @@ class VerificationContext:
         self._dialect = dialect
         self._risk: List[float] = []
         self._violations: List[dict] = []
+        # location readers in FROM/JOIN (id -> name) not yet verified by the walk
+        self.pending_location_functions: Dict[int, str] = {}
 
     @property
     def can_fix(self) -> bool:

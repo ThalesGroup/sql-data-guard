@@ -3,14 +3,15 @@ Suggesting and applying allow-list changes to a configuration.
 
 ``suggest_config`` answers "what would this query need to be allowed?" and ``merge_config``
 applies such an answer to a configuration. Both only deal with the allow-lists (``tables`` and
-their columns, and ``databases``); restrictions, masks, function lists, limits and catalogs are
-never touched.
+their columns, ``databases`` and location ``resources``); restrictions, masks, function lists,
+limits, catalogs and ``allowed_schemes`` are never touched.
 """
 
 import copy
 import logging
 from typing import List, Optional
 
+from .resource_locations import LocationError, merge_resources, validate_resource_list
 from .sql_data_guard import _verify_sql
 
 logger = logging.getLogger(__name__)
@@ -52,12 +53,15 @@ def validate_delta(delta: dict, table_level: bool = False) -> None:
     if (
         not isinstance(delta, dict)
         or "tables" not in delta
-        or not set(delta) <= {"tables", "databases"}
+        or not set(delta) <= {"tables", "databases", "resources"}
         or not isinstance(delta["tables"], list)
     ):
         raise ValueError(
-            "A config delta must be an object with a 'tables' list and optionally a 'databases' list."
+            "A config delta must be an object with a 'tables' list and optionally "
+            "'databases' and 'resources' lists."
         )
+    if "resources" in delta:
+        validate_resource_list(delta["resources"])
     if "databases" in delta:
         databases = delta["databases"]
         if not isinstance(databases, list) or not all(isinstance(d, str) and d for d in databases):
@@ -83,12 +87,18 @@ def merge_config(config: dict, delta: dict) -> dict:
 
     A delta table with the same name (and database) as a configured one adds its missing columns
     to it; any other delta table is appended. Delta databases missing from ``databases`` are
-    appended (the list is created if the configuration has none). Nothing else in the
+    appended (the list is created if the configuration has none), and so are delta resources
+    (entries covered by a broader approved one are dropped). Nothing else in the
     configuration changes, and the arguments are not modified. Raises ValueError if ``delta`` is
     malformed.
     """
     validate_delta(delta, config.get("table_level_access") is True)
     merged = copy.deepcopy(config)
+    if delta.get("resources"):
+        try:
+            merged["resources"] = merge_resources(merged.get("resources") or [], delta["resources"])
+        except LocationError as e:  # an invalid resource already in the configuration
+            raise ValueError(f"Invalid resource in the configuration: {e}") from None
     if delta.get("databases"):
         databases = merged.setdefault("databases", [])
         for database in delta["databases"]:
@@ -120,13 +130,16 @@ def suggest_config(sql: str, config: dict, dialect: Optional[str] = None) -> Opt
 
     Returns ``{"tables": [{"table_name", "database_name"?, "columns": [...]}, ...]}``, plus
     ``"databases": [...]`` when the configuration has a ``databases`` allow-list that lacks a
-    database the query uses, to be applied with ``merge_config``; ``{"tables": []}`` if the
+    database the query uses, and ``"resources": [{"uri": ...}]`` for locations the query reads
+    (``FROM 's3://...'``, ``read_parquet(...)``) that no approved resource covers, when their
+    scheme is in ``allowed_schemes``: the exact location, or for a ``*`` its directory (never a
+    whole bucket/host). These are applied with ``merge_config``; ``{"tables": []}`` if the
     query needs nothing added. Returns None when widening the allow-list cannot make the query
     acceptable:
 
     - the query is rejected for another reason (DML/DDL, several statements, a blocked function,
       a column that cannot be attributed to one table, a table of another catalog, an
-      unqualified table in strict mode, ...);
+      unqualified table in strict mode, a location that cannot be approved, ...);
     - it needs a table without naming any column (``SELECT *`` or ``COUNT(*)`` on a table the
       configuration does not know), because a configured table must list its columns. With
       ``table_level_access`` the table is suggested without ``columns`` instead.
@@ -149,6 +162,7 @@ def _suggest(sql: str, config: dict, dialect: Optional[str]) -> Optional[dict]:
     tables = working["tables"]
     delta_tables: dict = {}  # identity -> delta table
     delta_databases: List[str] = []
+    delta_resources: List[dict] = []
 
     def delta_for(entry: dict) -> dict:
         key = _identity(entry["table_name"], entry.get("database_name"))
@@ -169,6 +183,15 @@ def _suggest(sql: str, config: dict, dialect: Optional[str]) -> Optional[dict]:
                 if v["database_name"].lower() not in known:
                     working["databases"].append(v["database_name"])
                     delta_databases.append(v["database_name"])
+                    progress = True
+                continue
+            if v["type"] == "resource":
+                if v["uri"] is None:
+                    return None  # a location that cannot be approved
+                if v["uri"] not in {r["uri"] for r in delta_resources}:
+                    resource = {"uri": v["uri"]}
+                    working["resources"] = [*(working.get("resources") or []), resource]
+                    delta_resources.append(resource)
                     progress = True
                 continue
             if v["type"] not in ("table", "column"):
@@ -206,6 +229,8 @@ def _suggest(sql: str, config: dict, dialect: Optional[str]) -> Optional[dict]:
     delta: dict = {"tables": result}
     if delta_databases:
         delta["databases"] = delta_databases
+    if delta_resources:
+        delta["resources"] = delta_resources
     merged = merge_config(config, delta)
     verdict = _verify_sql(sql, merged, dialect)
     if not verdict["allowed"] and verdict["fixed"] is None:

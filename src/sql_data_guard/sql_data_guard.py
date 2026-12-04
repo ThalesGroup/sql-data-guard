@@ -14,6 +14,15 @@ from .metadata_statements import (
 )
 from .column_masking import find_mask, masked_select_item, mask_value, table_masks
 from .restriction_validation import validate_restrictions, UnsupportedRestrictionError
+from .location_sources import for_dialect as location_rules, looks_like_location, reader_locations
+from .resource_locations import (
+    LocationError,
+    allowed_schemes,
+    approved_resources,
+    covers,
+    parse_location,
+    suggestion_for,
+)
 from .restriction_verification import verify_restrictions
 from .verification_context import VerificationContext
 from .verification_utils import (
@@ -184,6 +193,8 @@ def _verify_sql(
             normalize_struct_access(parsed)
             _verify_functions(parsed, result)
             _verify_query_statement(parsed, result)
+            for display in result.pending_location_functions.values():
+                result.add_error(f"Function {display} is not allowed", False, 0.9)
         else:
             result.add_error("Could not find a query statement", False, 0.7)
     if isinstance(parsed, expr.Query) and result.can_fix:
@@ -383,9 +394,8 @@ def _verify_functions(query: expr.Expression, context: VerificationContext):
     Rejects calls to blocked functions (built-in list plus config["blocked_functions"]) and, when
     config["allowed_functions"] is set, to any function that is not in that list.
     """
-    blocked = _DEFAULT_BLOCKED_FUNCTIONS | {
-        f.lower() for f in context.config.get("blocked_functions") or []
-    }
+    user_blocked = {f.lower() for f in context.config.get("blocked_functions") or []}
+    blocked = _DEFAULT_BLOCKED_FUNCTIONS | user_blocked
     allowed_config = context.config.get("allowed_functions")
     allowed = {f.lower() for f in allowed_config} if allowed_config is not None else None
     for func in query.find_all(expr.Func):
@@ -397,6 +407,11 @@ def _verify_functions(query: expr.Expression, context: VerificationContext):
         display, names = _function_names(func)
         # a blocked function is blocked whatever schema it is called through
         bare_names = {n.rsplit(".", 1)[-1] for n in names}
+        if _is_location_function_source(func, context) and not bare_names & user_blocked:
+            # a reader of a location in FROM/JOIN: allowed only if the walk verifies its location
+            # (see _verify_location_source); one the walk never reaches is rejected at the end
+            context.pending_location_functions[id(func)] = display
+            continue
         if bare_names & blocked or any(
             n.startswith(_BLOCKED_FUNCTION_PREFIXES) for n in names
         ):
@@ -607,6 +622,9 @@ def _verify_table_reference(t: expr.Table, context: VerificationContext) -> bool
             False,
             1,
         )
+        return False
+    if _location_kind(t, context) is not None:
+        context.add_error(f"Location {t.name} is not allowed here", False, 1)
         return False
     if not _verify_table_database(t, context):
         return False
@@ -882,25 +900,63 @@ def _verify_col(
             ):
                 return True
             return _reject_col(col, context, in_select, from_tables=from_tables)
-    if (
-        (
-            col.table == ""
-            and (
-                col.name.lower() in {c.lower() for t_cols in visible.values() for c in t_cols}
-                or any(WILDCARD in t_cols for t_cols in visible.values())
-            )
-        )
-        or (
-            any(
-                column_allowed(col, config_t)
-                for config_t in context.config["tables"]
-                for t in from_tables
-                if table_matches(t, config_t)
-            )
-        )
+    if col.table == "" and col.name.lower() in {
+        c.lower() for t_cols in visible.values() for c in t_cols
+    }:
+        return True
+    if any(
+        column_allowed(col, config_t)
+        for config_t in context.config["tables"]
+        for t in from_tables
+        if table_matches(t, config_t)
     ):
         return True
+    if col.table == "" and any(WILDCARD in t_cols for t_cols in visible.values()):
+        # A source with unchecked columns (a location, or a CTE / derived table that kept a `*`)
+        # may not have this column; the database then resolves it to another visible table, which
+        # can be a hidden column. Allowed only if every visible table could provide it legally.
+        if _unqualified_wildcard_column_allowed(col, context, from_tables):
+            return True
+        context.add_violation(
+            {"type": "column", "column": col.name, "table_name": None, "database_name": None}
+        )
+        message = (
+            f"Column {col.name} is not allowed: qualify it with its table, as a source with "
+            "unchecked columns is in scope"
+        )
+        if in_select:
+            context.add_error(f"{message}. Column removed from SELECT clause", True, 0.3)
+        else:
+            context.add_error(message, False, 0.8)
+        return False
     return _reject_col(col, context, in_select, from_tables=from_tables)
+
+
+def _unqualified_wildcard_column_allowed(
+    col: expr.Column, context: VerificationContext, from_tables: List[expr.Table]
+) -> bool:
+    """
+    An unqualified column justified only by a source with unchecked columns: allowed when no
+    visible real table can have a hidden column (each is approved as a whole), or when a visible
+    real table allows it (whichever table the database picks, the column is allowed).
+    """
+    real = [
+        t
+        for scope in context.table_scopes or [from_tables]
+        for t in scope
+        if t.db or t.name not in context.cte_names
+    ]
+    configured = [
+        (t, config_t)
+        for t in real
+        for config_t in context.config["tables"]
+        if table_matches(t, config_t)
+    ]
+    if any(column_allowed(col, config_t) for _, config_t in configured):
+        return True
+    return all(
+        any("columns" not in config_t for u, config_t in configured if u is t) for t in real
+    )
 
 
 def _column_owner(
@@ -967,10 +1023,23 @@ def _verify_other_clauses_columns(
     ]
     # WINDOW w AS (PARTITION BY ... ORDER BY ...): the columns it orders / partitions by
     clauses += list(query_statement.args.get("windows") or [])
+    restricted = any(
+        config_t.get("restrictions")
+        for t in from_tables
+        for config_t in context.config["tables"]
+        if table_matches(t, config_t)
+    )
     for join in query_statement.args.get("joins") or []:
-        if str(join.args.get("method") or "").upper() == "NATURAL":
+        method = str(join.args.get("method") or "").upper()
+        if method == "NATURAL":
             # joins on every column name the tables share, hidden columns included
             context.add_error("NATURAL JOIN is not allowed", False, 0.9)
+        elif method in ("POSITIONAL", "ASOF") and restricted:
+            # DuckDB pairs rows by position / with the nearest row before WHERE runs, so the
+            # pairing depends on the rows the restriction hides
+            context.add_error(
+                f"{method} JOIN is not allowed on a table with restrictions", False, 0.9
+            )
     clauses += [j.args.get("on") for j in query_statement.args.get("joins") or []]
     # the arguments of an UNNEST in FROM / JOIN read columns of the sibling tables
     for src in [get_from(query_statement), *(query_statement.args.get("joins") or [])]:
@@ -1036,7 +1105,11 @@ def _get_from_clause_tables(
     for clause in clauses:
         for t in find_direct(clause, expr.Table):
             if isinstance(t, expr.Table):
-                result.append(t)
+                if _location_kind(t, context) is not None:
+                    # a file / object-store source: not a table of the configuration
+                    _verify_location_source(t, context, sources)
+                else:
+                    result.append(t)
     # Derived tables and LATERAL bodies can refer to the other tables of this FROM clause
     # (LATERAL in PostgreSQL, MySQL, DuckDB...), so they are verified with those tables in scope.
     context.push_tables(result)
@@ -1081,3 +1154,93 @@ def _add_table_alias(
             context.dynamic_tables[table_alias.alias_or_name] = column_names
             if sources is not None:
                 sources.add(table_alias.alias_or_name)
+
+
+def _is_location_function_source(func: expr.Func, context: VerificationContext) -> bool:
+    """A registered location reader that is the source of a FROM/JOIN item (`FROM read_csv(...)`)."""
+    parent = func.parent
+    if not (isinstance(parent, expr.Table) and parent.this is func):
+        return False
+    return bool(_function_names(func)[1] & location_rules(context.dialect).readers)
+
+
+def _location_kind(t: expr.Table, context: VerificationContext) -> Optional[str]:
+    """
+    "function" for a registered location reader, "literal" for a table name that is a location
+    (`FROM 's3://b/x.parquet'`, `FROM '/data/x.csv'`, `FROM 'x.csv'` in DuckDB), else None. A name
+    matching a configured table is that table. The dialect rules are in location_sources.py.
+    """
+    if isinstance(t.this, expr.Func):
+        return "function" if _is_location_function_source(t.this, context) else None
+    if not isinstance(t.this, (expr.Identifier, expr.Var)):
+        return None
+    if not looks_like_location(t.name, location_rules(context.dialect)):
+        return None
+    if any(table_matches(t, config_t) for config_t in context.config["tables"]):
+        return None
+    return "literal"
+
+
+def _verify_location_source(t: expr.Table, context: VerificationContext, sources: set):
+    """
+    Verifies a FROM/JOIN item that reads a location and registers it as a source whose columns
+    are not checked (the resource is approved as a whole).
+    """
+    kind = _location_kind(t, context)
+    func = t.this if kind == "function" else None
+    label = _function_names(func)[0] if func is not None else t.name
+    if func is not None:
+        context.pending_location_functions.pop(id(func), None)
+    try:
+        if t.args.get("pivots"):
+            raise LocationError("PIVOT/UNPIVOT is not supported")
+        if t.db or t.catalog:
+            raise LocationError("a qualified location or reader is not supported")
+        texts = (
+            reader_locations(func, location_rules(context.dialect))
+            if func is not None
+            else [t.name]
+        )
+    except LocationError as e:
+        context.add_error(f"Location source {label} is not allowed: {e}", False, 1)
+        context.add_violation({"type": "resource", "uri": None})
+        texts = []
+    for text in texts:
+        _verify_location(text, context)
+    name = t.alias_or_name or f"__location_{id(t)}"
+    alias = t.args.get("alias")
+    columns = {c.name for c in alias.columns} if alias is not None else set()
+    context.dynamic_tables[name] = columns | {WILDCARD}
+    sources.add(name)
+
+
+def _verify_location(text: str, context: VerificationContext):
+    """A location read by the query must be covered by an approved resource of an allowed scheme."""
+    try:
+        location = parse_location(text)
+    except LocationError as e:
+        context.add_error(f"Location {text} is not allowed: {e}", False, 1)
+        context.add_violation({"type": "resource", "uri": None})
+        return
+    if location.scheme not in allowed_schemes(context.config):
+        context.add_error(
+            f"Location {location.uri} is not allowed: scheme {location.scheme} is not in "
+            "allowed_schemes",
+            False,
+            1,
+        )
+        context.add_violation({"type": "resource", "uri": None})
+        return
+    if any(covers(approved, location) for approved in approved_resources(context.config)):
+        return
+    suggestion = suggestion_for(location)
+    if suggestion is None:
+        context.add_error(
+            f"Location {location.uri} is not allowed: a wildcard at the root of "
+            f"{location.scheme}://{location.authority}/ cannot be approved",
+            False,
+            1,
+        )
+    else:
+        context.add_error(f"Location {location.uri} is not allowed", False, 1)
+    context.add_violation({"type": "resource", "uri": suggestion})
