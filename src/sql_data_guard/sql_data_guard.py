@@ -3,6 +3,7 @@ from typing import List, Optional
 
 import sqlglot
 import sqlglot.expressions as expr
+from sqlglot.dialects.mysql import MySQL
 from sqlglot.optimizer.simplify import simplify
 
 from .metadata_statements import (
@@ -139,6 +140,13 @@ def _verify_sql(
         }
 
     result = VerificationContext(config, dialect)
+    if _has_executable_comment(sql, dialect):
+        result.add_error(
+            "Version-specific comments (/*! ... */) are not allowed: MySQL executes their content",
+            False,
+            1,
+        )
+        return _result(result, violations)
     if config.get("allow_metadata") and starts_with_show(sql, dialect):
         # SHOW is matched on its tokens: most dialects do not parse it
         _verify_metadata(classify_show(sql, dialect), result)
@@ -183,6 +191,28 @@ def _verify_sql(
     if parsed is not None and result.can_fix and len(result.errors) > 0:
         result.fixed = parsed.sql(dialect=dialect)
     return _result(result, violations)
+
+
+def _has_executable_comment(sql: str, dialect: Optional[str]) -> bool:
+    """
+    True for a MySQL `/*! ... */` or MariaDB `/*M! ... */` comment. The server runs the text
+    inside, but sqlglot reads it as a plain comment, so the guard would never see it. Tokens are
+    used so a `/*!` inside a string literal is not a match.
+    """
+    if "/*" not in sql or dialect is None:
+        return False
+    try:
+        dialect_obj = sqlglot.Dialect.get_or_raise(dialect)
+        if not isinstance(dialect_obj, MySQL):  # also Doris, StarRocks...
+            return False
+        tokens = dialect_obj.tokenize(sql)
+    except sqlglot.errors.SqlglotError:
+        return False  # the parser reports it
+    return any(
+        (c.startswith("!") or c.startswith("M!"))
+        for token in tokens
+        for c in token.comments or []
+    )
 
 
 def _result(context: VerificationContext, violations: Optional[List[dict]]) -> dict:
@@ -266,6 +296,15 @@ _DEFAULT_BLOCKED_FUNCTIONS = frozenset(
         "load_file",
         "sleep",
         "benchmark",
+        "get_lock",  # MySQL: advisory locks and replication waits block the connection
+        "release_lock",
+        "release_all_locks",
+        "is_free_lock",
+        "is_used_lock",
+        "master_pos_wait",
+        "source_pos_wait",
+        "wait_for_executed_gtid_set",
+        "wait_until_sql_thread_after_gtids",
         "xp_cmdshell",
         "read_csv",
         "read_csv_auto",
@@ -370,6 +409,10 @@ def _verify_functions(query: expr.Expression, context: VerificationContext):
     for param in query.find_all(expr.SessionParameter, expr.Parameter):
         if param.sql().startswith("@@"):
             context.add_error(f"System variable {param.sql()} is not allowed", False, 0.7)
+    # MySQL `@var := value` writes session state that outlives the query
+    for assignment in query.find_all(expr.PropertyEQ):
+        if isinstance(assignment.this, (expr.Parameter, expr.SessionParameter)):
+            context.add_error("Variable assignment is not allowed", False, 0.7)
 
 
 def _literal_int(limit: Optional[expr.Expression]) -> Optional[int]:

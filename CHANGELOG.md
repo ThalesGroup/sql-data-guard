@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Security
+- MySQL version-specific comments (`/*! ... */`, and MariaDB `/*M! ... */`) are rejected for the MySQL family of dialects (mysql, doris, starrocks). The server executes their content but sqlglot reads them as plain comments, so `WHERE account_id = 123 /*!50000 OR 1=1 */` or `SELECT /*! secret, */ id ...` passed verification and returned rows and columns the policy hides (confirmed on MySQL 8.4). Plain `/* */`, `/*+ hint */`, `#` and `-- ` comments, and `/*!` inside a string literal, are still accepted.
+- MySQL `@var := value` (writes session state) is rejected, and `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `IS_FREE_LOCK`, `IS_USED_LOCK`, `MASTER_POS_WAIT`, `SOURCE_POS_WAIT` and the GTID wait functions join the default blocked functions (they block or lock the connection).
+
+### Added
+- `test/test_mysql_unit.py`: MySQL syntax, rejection and fix cases, plus differential tests that run the guarded query on a real MySQL when `SDG_MYSQL_PORT` is set (skipped otherwise).
+
 ## 0.2.5 - 2026-12-03
 
 ### Fixed
